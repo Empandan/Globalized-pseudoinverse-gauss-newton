@@ -1,0 +1,1 @@
+Gauss–Newton optimization algorithm for nonlinear least-squares with Moore–Penrose pseudoinverse.
