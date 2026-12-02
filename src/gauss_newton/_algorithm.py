@@ -1,3 +1,5 @@
+from collections.abc import Callable
+
 from ._types import *
 from ._internal import *
 
@@ -60,46 +62,45 @@ def _jacobian_c(
 
 
 def _line_search(
-        f: Fun0[float],
+        objective: Callable[[float], tuple[float, Vec]],
+        f_0: float,
         d: float,
         epsilon: float = 1e-4,
         maxiter: int = 64
-    ) -> float:
-    if not np.isfinite(d) or d >= 0.:
-        return np.nan
-    d = epsilon * d
+    ) -> tuple[float, Vec | None]:
+    if not np.isfinite(f_0) or not np.isfinite(d) or d >= 0.:
+        return np.nan, None
 
-    f_0 = f(0.)
-    if not np.isfinite(f_0):
-        return np.nan
+    rho = np.sqrt(2)  # expansion factor
+    eta = rho / (1. + rho)  # threshold for attempting expansion
 
-    def _armijo(rho: float, f_rho: float) -> bool:
-        return np.isfinite(f_rho) and f_rho - f_0 <= rho * d
+    def armijo(x: float, f_x: float) -> bool:
+        return np.isfinite(f_x) and f_x - f_0 <= x * epsilon * d
 
     alpha = 1.
-    f_alpha = f(alpha)
+    f_alpha, r_alpha = objective(alpha)
 
-    if _armijo(alpha, f_alpha):
-        # Initially try to expand towards larger step sizes
-        for _ in range(maxiter):
-            beta = alpha * np.sqrt(2)
-            f_beta = f(beta)
-
-            # Decreasing and Armijo satisfied?
-            if not _armijo(beta, f_beta) or f_beta >= f_alpha:
-                break
-
-            alpha, f_alpha = beta, f_beta
-    else:
+    if not armijo(alpha, f_alpha):
         # Armijo backtracking
         for _ in range(maxiter):
             alpha /= 2.
-            if _armijo(alpha, f(alpha)):
+            f_alpha, r_alpha = objective(alpha)
+            if armijo(alpha, f_alpha):
                 break
         else:
-            return np.nan
+            return np.nan, None
+    elif f_alpha - f_0 < eta * d:
+        # Expansion
+        for _ in range(maxiter):
+            beta = rho * alpha
+            f_beta, r_beta = objective(beta)
 
-    return alpha
+            if not armijo(beta, f_beta) or f_beta >= f_alpha:
+                break
+
+            alpha, f_alpha, r_alpha = beta, f_beta, r_beta
+
+    return alpha, r_alpha
 
 
 def gauss_newton(
@@ -119,12 +120,14 @@ def gauss_newton(
         nonlocal N
 
         N = N + 1
-        return phi(x, t) - y
-
-    def objective(rho):
-        r = residual(theta + rho * delta)
         with np.errstate(over="ignore", invalid="ignore"):
-            return np.dot(r, r)
+            return phi(x, t) - y
+
+    def objective(x: float) -> tuple[float, Vec]:
+        r = residual(theta + x * delta)
+        with np.errstate(over="ignore", invalid="ignore"):
+            f = np.dot(r, r)
+        return f, r
 
     theta = np.asarray(theta0, dtype=np.float64)
 
@@ -132,25 +135,24 @@ def gauss_newton(
 
     def update_metrics():
         metrics.append(GaussNewtonIteration(
-            theta, delta, alpha, r, grad, N - N_0, N_ls
+            theta, delta, alpha, r_0, grad, N - N_0, N_ls
         ))
 
-    i = 0
+    r_0: Vec = residual(theta); i = 0
     while True:
-        N_0  = N
+        N_0  = N if i > 0 else 0
         N_ls = 0
 
         grad = delta = np.full_like(theta, np.nan)
         alpha = grad_norm = np.nan
 
-        r: Vec = residual(theta)
-        if not np.isfinite(r).all():
+        if not np.isfinite(r_0).all():
             status = GaussNewtonExitStatus.RESIDUAL_FAILED
             break
 
         J: Mat = _jacobian_c(residual, theta) \
             if jacobian is None else jacobian(theta)
-        grad: Vec = 2 * (J.T @ r)
+        grad: Vec = 2 * (J.T @ r_0)
         if not np.isfinite(J).all() or not np.isfinite(grad).all():
             status = GaussNewtonExitStatus.JACOBIAN_FAILED
             break
@@ -165,7 +167,7 @@ def gauss_newton(
             break
 
         try:
-            delta = la.lstsq(J, -r)[0]
+            delta = la.lstsq(J, -r_0)[0]
         except la.LinAlgError:
             pass
 
@@ -174,16 +176,25 @@ def gauss_newton(
             break
 
         N_ls = N
-        alpha = _line_search(objective, np.dot(grad, delta))
+        with np.errstate(over="ignore", invalid="ignore"):
+            f_0 = np.dot(r_0, r_0)
+
+        alpha, r_alpha = _line_search(
+            objective,
+            f_0,
+            np.dot(grad, delta)
+        )
         N_ls = N - N_ls
 
-        if not np.isfinite(alpha):
+        if not np.isfinite(alpha) or r_alpha is None:
             status = GaussNewtonExitStatus.LINE_SEARCH_FAILED
             break
 
         update_metrics()
 
-        theta = theta + alpha * delta; i = i + 1
+        theta = theta + alpha * delta
+
+        r_0 = r_alpha; i = i + 1
 
     update_metrics()
 
